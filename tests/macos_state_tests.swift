@@ -1,0 +1,159 @@
+import Foundation
+
+@main
+struct MacOSStateTests {
+  static func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
+    if !condition() {
+      fputs("FAIL: \(message)\n", stderr)
+      exit(1)
+    }
+  }
+
+  static func main() {
+    expect(
+      foregroundReconciliationAction(trackedPID: 100, observerAvailable: true, candidatePID: 200) == .rebuildObserver,
+      "activation/poll PID change must rebuild the observer"
+    )
+    expect(
+      foregroundReconciliationAction(trackedPID: 200, observerAvailable: true, candidatePID: 200) == .refreshWindow,
+      "same PID with a live observer must only refresh the focused window"
+    )
+    expect(
+      foregroundReconciliationAction(trackedPID: 200, observerAvailable: false, candidatePID: 200) == .rebuildObserver,
+      "a missing observer must be repaired even when the PID is unchanged"
+    )
+    expect(
+      !axCallbackBelongsToForeground(trackedPID: 200, elementPID: 100),
+      "a stale AX callback must not overwrite the current foreground app"
+    )
+    expect(
+      axCallbackBelongsToForeground(trackedPID: 200, elementPID: 200),
+      "an AX callback for the tracked PID must be accepted"
+    )
+    expect(
+      !axCallbackBelongsToForeground(trackedPID: nil, elementPID: 200),
+      "an AX callback must be rejected when no foreground PID is tracked"
+    )
+    expect(
+      !axTitleCallbackBelongsToFocusedWindow(
+        hasFocusedWindow: true,
+        elementIsFocusedWindow: false
+      ),
+      "a queued title-change from a previous window of the same PID must be dropped"
+    )
+    expect(
+      axTitleCallbackBelongsToFocusedWindow(
+        hasFocusedWindow: true,
+        elementIsFocusedWindow: true
+      ),
+      "a title-change for the focused window must be accepted"
+    )
+    expect(
+      !axTitleCallbackBelongsToFocusedWindow(
+        hasFocusedWindow: false,
+        elementIsFocusedWindow: false
+      ),
+      "a title-change must be rejected when no focused window is tracked"
+    )
+    expect(
+      shouldAttemptTitleNotificationRegistration(
+        hasObserver: true,
+        windowPresent: true,
+        windowChanged: true,
+        titleNotificationRegistered: false
+      ),
+      "a new focused window must attempt title-notification registration"
+    )
+    expect(
+      !shouldAttemptTitleNotificationRegistration(
+        hasObserver: true,
+        windowPresent: true,
+        windowChanged: false,
+        titleNotificationRegistered: true
+      ),
+      "an already-registered unchanged window must not re-register"
+    )
+    expect(
+      shouldAttemptTitleNotificationRegistration(
+        hasObserver: true,
+        windowPresent: true,
+        windowChanged: false,
+        titleNotificationRegistered: false
+      ),
+      "a failed title-notification registration must be retried on the next poll"
+    )
+    expect(
+      shouldAttemptTitleNotificationRegistration(
+        hasObserver: true,
+        windowPresent: false,
+        windowChanged: true,
+        titleNotificationRegistered: true
+      ),
+      "clearing the focused window must still run so the previous title notification can be removed"
+    )
+    expect(
+      !shouldAttemptTitleNotificationRegistration(
+        hasObserver: false,
+        windowPresent: true,
+        windowChanged: true,
+        titleNotificationRegistered: false
+      ),
+      "title registration requires a live AX observer"
+    )
+    expect(
+      browserHeartbeatAfterContextFailure(app: "Google Chrome")
+        == BrowserFallbackHeartbeat(app: "Google Chrome", title: "", url: nil),
+      "Chrome context failure must keep app identity and drop title/URL"
+    )
+    expect(
+      browserHeartbeatAfterContextFailure(app: "Brave Browser").title.isEmpty
+        && browserHeartbeatAfterContextFailure(app: "Brave Browser").url == nil,
+      "Chrome-equivalent context failure must never emit AX title or URL"
+    )
+    expect(
+      browserHeartbeatAfterContextFailure(app: "Safari")
+        == BrowserFallbackHeartbeat(app: "Safari", title: "", url: nil),
+      "Safari context failure must keep app identity and drop AX title/URL"
+    )
+    expect(
+      heartbeatIsThrottled(secondsSinceLast: 0.2, dataUnchanged: true),
+      "an unchanged heartbeat within 0.5s (window resize burst) must be throttled"
+    )
+    expect(
+      !heartbeatIsThrottled(secondsSinceLast: 0.2, dataUnchanged: false),
+      "a window or title change within 0.5s of the last heartbeat must not be dropped"
+    )
+    expect(
+      !heartbeatIsThrottled(secondsSinceLast: 0.6, dataUnchanged: true),
+      "an unchanged heartbeat after 0.5s must be sent"
+    )
+    expect(
+      !heartbeatIsThrottled(secondsSinceLast: nil, dataUnchanged: false),
+      "the first heartbeat must be sent"
+    )
+
+    expect(isZoomMeetingWindow(identifier: "zm.meeting.window.main"), "the meeting window must be recognised")
+    expect(!isZoomMeetingWindow(identifier: nil), "a window without an identifier is not the meeting window")
+    expect(!isZoomMeetingWindow(identifier: "zm.main.window"), "other Zoom windows are not the meeting window")
+    expect(!isZoomMeetingWindow(identifier: ""), "an empty identifier is not the meeting window")
+
+    expect(zoomMeetingTitle(topic: "Weekly sync", windowTitle: "Zoom Meeting") == "Weekly sync", "a topic replaces the window title")
+    expect(zoomMeetingTitle(topic: "  Weekly sync\n", windowTitle: "Zoom Meeting") == "Weekly sync", "the topic is trimmed")
+    expect(zoomMeetingTitle(topic: "Réunion – 会議", windowTitle: "Zoom Meeting") == "Réunion – 会議", "non-ASCII topics are kept")
+    expect(zoomMeetingTitle(topic: nil, windowTitle: "Zoom Meeting") == "Zoom Meeting", "a missing topic keeps the window title")
+    expect(zoomMeetingTitle(topic: "", windowTitle: "Zoom Meeting") == "Zoom Meeting", "an empty topic keeps the window title")
+    expect(zoomMeetingTitle(topic: " \n\t", windowTitle: "Zoom Meeting") == "Zoom Meeting", "a whitespace-only topic keeps the window title")
+    expect(zoomMeetingTitle(topic: nil, windowTitle: "") == "", "an empty window title is kept as-is, not replaced by a constant")
+    expect(zoomMeetingTitle(topic: nil, windowTitle: "Something else") == "Something else", "fallback is the actual window title")
+
+    expect(titlesForExclusionCheck(finalTitle: "Weekly sync", originalTitle: "Zoom Meeting") == ["Weekly sync", "Zoom Meeting"], "exclusion rules see both topic and original title")
+    expect(titlesForExclusionCheck(finalTitle: "Zoom Meeting", originalTitle: "Zoom Meeting") == ["Zoom Meeting"], "an unchanged title is checked once")
+    expect(titlesForExclusionCheck(finalTitle: "Some page", originalTitle: nil) == ["Some page"], "non-Zoom heartbeats check only the final title")
+    expect(
+      !focusSettleDelays.isEmpty && focusSettleDelays == focusSettleDelays.sorted()
+        && focusSettleDelays.allSatisfy { $0 > 0 && $0 < 10 },
+      "settle re-reads must be ascending and land before the 10 s poll"
+    )
+    print("macOS foreground state tests passed")
+  }
+}

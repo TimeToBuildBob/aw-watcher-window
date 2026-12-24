@@ -1,0 +1,116 @@
+import Foundation
+
+enum ForegroundReconciliationAction: Equatable {
+  case rebuildObserver
+  case refreshWindow
+}
+
+struct BrowserFallbackHeartbeat: Equatable {
+  let app: String
+  let title: String
+  let url: String?
+}
+
+func foregroundReconciliationAction(
+  trackedPID: pid_t?,
+  observerAvailable: Bool,
+  candidatePID: pid_t
+) -> ForegroundReconciliationAction {
+  if trackedPID != candidatePID || !observerAvailable {
+    return .rebuildObserver
+  }
+  return .refreshWindow
+}
+
+func axCallbackBelongsToForeground(trackedPID: pid_t?, elementPID: pid_t?) -> Bool {
+  guard let trackedPID = trackedPID, let elementPID = elementPID else {
+    return false
+  }
+  return trackedPID == elementPID
+}
+
+/// Title-change callbacks are per-window. A queued event from a previous
+/// window of the same PID must not overwrite the current focused window.
+func axTitleCallbackBelongsToFocusedWindow(
+  hasFocusedWindow: Bool,
+  elementIsFocusedWindow: Bool
+) -> Bool {
+  guard hasFocusedWindow else {
+    return false
+  }
+  return elementIsFocusedWindow
+}
+
+/// Title-change notifications are registered on the focused window. If that
+/// add fails once (window not ready yet), later polls must retry instead of
+/// treating the window as already observed.
+func shouldAttemptTitleNotificationRegistration(
+  hasObserver: Bool,
+  windowPresent: Bool,
+  windowChanged: Bool,
+  titleNotificationRegistered: Bool
+) -> Bool {
+  guard hasObserver else {
+    return false
+  }
+  if windowChanged {
+    return true
+  }
+  return windowPresent && !titleNotificationRegistered
+}
+
+/// Browser ScriptingBridge is URL/title enrichment, and for Chrome the only
+/// incognito detector. Safari cannot expose private-browsing state at all.
+/// If that lookup fails, keep the app identity so foreground tracking stays
+/// coherent, but drop title and URL so a private page cannot leak via AX.
+func browserHeartbeatAfterContextFailure(app: String) -> BrowserFallbackHeartbeat {
+  return BrowserFallbackHeartbeat(app: app, title: "", url: nil)
+}
+
+/// Resizing a window fires a burst of sub-second heartbeats with the same
+/// data; those are throttled. A heartbeat whose app, title or URL changed is
+/// never throttled: dropping it would credit the new window to the previous
+/// one until the next 10 s poll.
+func heartbeatIsThrottled(secondsSinceLast: TimeInterval?, dataUnchanged: Bool) -> Bool {
+  guard let secondsSinceLast = secondsSinceLast else {
+    return false
+  }
+  return dataUnchanged && secondsSinceLast <= 0.5
+}
+
+/// AXIdentifier of Zoom's meeting window. Its AX title is always "Zoom Meeting".
+let ZOOM_MEETING_WINDOW_IDENTIFIER = "zm.meeting.window.main"
+
+/// AXIdentifier of the meeting window's direct child whose AXDescription is the meeting topic.
+let ZOOM_MEETING_TOPIC_IDENTIFIER = "MeetingTopBarInfoButton"
+
+/// Only the meeting window carries a topic; Zoom's main, chat and settings windows keep their own titles.
+func isZoomMeetingWindow(identifier: String?) -> Bool {
+  return identifier == ZOOM_MEETING_WINDOW_IDENTIFIER
+}
+
+/// A usable topic replaces the window title; otherwise keep whatever title the window actually had.
+func zoomMeetingTitle(topic: String?, windowTitle: String) -> String {
+  let trimmed = topic?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+  return trimmed.isEmpty ? windowTitle : trimmed
+}
+
+/// Exclusion rules must also see the title that was replaced, so a pattern
+/// written for the original window title keeps redacting the heartbeat.
+func titlesForExclusionCheck(finalTitle: String, originalTitle: String?) -> [String] {
+  guard let originalTitle = originalTitle, originalTitle != finalTitle else {
+    return [finalTitle]
+  }
+  return [finalTitle, originalTitle]
+}
+
+/// Seconds after an activation or focused-window notification at which the
+/// foreground window is read again. AppKit makes a window key, and AX starts
+/// reporting it as focused (with its title), slightly after the notification
+/// fires. A single read can return the previous window, or fail with
+/// kAXErrorCannotComplete right after an app activates, and the 10 s poll was
+/// the only correction, so a whole interval was recorded under the wrong
+/// title (ActivityWatch/aw-watcher-window#183). Re-reads are cheap and
+/// idempotent: identical heartbeats merge, and every re-read stays well
+/// inside the poll interval.
+let focusSettleDelays: [TimeInterval] = [0.25, 1.0, 3.0]
